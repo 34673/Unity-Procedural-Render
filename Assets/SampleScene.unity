@@ -329,7 +329,6 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::Grass
   terrain: {fileID: 1252592792}
   generationTexture: {fileID: 2800000, guid: af719232a32c7bf4d803177d53fa6e77, type: 3}
-  drawDistance: 400
   assets:
   - mesh: {fileID: -5754084199372789682, guid: c12c6fba0177e7f438903dce2c2d5f84, type: 3}
     material: {fileID: 2100000, guid: 53b16bd5d335dea42b9e0d3cfad05d37, type: 2}
@@ -342,9 +341,13 @@ MonoBehaviour:
   setupShader: {fileID: 7200000, guid: b82684bb7ccf2164b82855be4ca9b25a, type: 3}
   setupRaycastsKernel: SetupRaycasts
   fillTransformsKernel: FillTransforms
-  cullShader: {fileID: 7200000, guid: d978c1a7cc33a414a823b25142f88aa3, type: 3}
-  cullKernel: Cull
-  combined: {fileID: 0}
+  drawOptimizer:
+    drawDistance: 400
+    shader: {fileID: 7200000, guid: 04d3d820dba618c40ba91b775d5035cf, type: 3}
+    cullKernelName: Cull
+    assets: []
+    combinedMesh: {fileID: 0}
+    externalGeometricError: 0
   totalInstances: 0
   canRender: 0
 --- !u!33 &1252592792 stripped

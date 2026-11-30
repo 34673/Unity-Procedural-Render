@@ -1,0 +1,49 @@
+#pragma use_dxc
+struct Plane{
+	float3 normal;
+	float distance;
+};
+//======================================
+// Cull
+//======================================
+#pragma kernel Cull
+cbuffer Globals{
+	float3 cameraPosition;
+	float drawDistance;
+};
+StructuredBuffer<Plane> frustumPlanes;
+StructuredBuffer<float> geometricError;
+StructuredBuffer<float3x4> transforms;
+RWStructuredBuffer<uint> indirectBuffer;
+RWStructuredBuffer<uint> visibleOffsets;
+RWStructuredBuffer<uint> visibleCounters;
+int drawID;
+int totalThreads;
+#define INDIRECT_INSTANCE_COUNT(index) indirectBuffer[index * 5 + 1]
+#define INDIRECT_BASE_INSTANCE(index) indirectBuffer[index * 5 + 4]
+[numthreads(64,1,1)]
+void Cull(uint3 id : SV_DispatchThreadID){
+	if(id.x >= totalThreads){return;}
+	uint offset = INDIRECT_BASE_INSTANCE(drawID) + id.x;
+	float3 objectPosition = float3(transforms[offset][0].w,transforms[offset][1].w,transforms[offset][2].w);
+    float distanceToCamera = distance(cameraPosition,objectPosition);
+    bool visible = distanceToCamera <= drawDistance;
+	if(!visible){
+		InterlockedAdd(INDIRECT_INSTANCE_COUNT(drawID),-1);
+		return;
+	}
+	uint planeCount, _;
+	frustumPlanes.GetDimensions(planeCount,_);
+	for(int index = 0;index < planeCount;index += 1){
+		Plane plane = frustumPlanes[index];
+		float signedDistance = dot(plane.normal,objectPosition) + plane.distance;
+		visible = signedDistance >= -geometricError[drawID];
+		if(visible){continue;}
+		InterlockedAdd(INDIRECT_INSTANCE_COUNT(drawID),-1);
+		return;
+	}
+	uint counter;
+	InterlockedAdd(visibleCounters[drawID],1,counter);
+    uint visibleIndex = INDIRECT_BASE_INSTANCE(drawID) + counter;
+	visibleOffsets[visibleIndex] = offset;
+}

@@ -1,5 +1,3 @@
-using System;
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Unity.Burst;
 using Unity.Collections;
@@ -14,8 +12,7 @@ namespace ProceduralRender{
 	public class ProceduralRender : MonoBehaviour{
 		public MeshFilter terrain;
 		public Texture2D generationTexture;
-		[Range(0,1000)] public float drawDistance = 100;
-		public List<ProceduralAssets> assets = new();
+		public DrawOptimizer.Assets[] assets;
 		[Header("Shaders")]
 		[Tooltip("Compute version of UnifiedRayTracing Shader")]
 		public ComputeShader raycastShader;
@@ -24,42 +21,14 @@ namespace ProceduralRender{
 		public ComputeShader setupShader;
 		public string setupRaycastsKernel = "SetupRaycasts";
 		public string fillTransformsKernel = "FillTransforms";
-		public ComputeShader cullShader;
-		public string cullKernel = "Cull";
-		[HideInInspector] public GraphicsBuffer indirectBuffer;
+		public DrawOptimizer.DrawOptimizer drawOptimizer;
 		[HideInInspector] public GraphicsBuffer rays;
 		[HideInInspector] public GraphicsBuffer transforms;
-		[HideInInspector] public GraphicsBuffer frustumPlanes;
-		[HideInInspector] public GraphicsBuffer visibleOffsets;
-		[HideInInspector] public GraphicsBuffer visibleOffsetCounters;
-		[HideInInspector] public GraphicsBuffer objectRadii;
-		[HideInInspector] public Mesh combined;
 		[HideInInspector] public int totalInstances;
 		[HideInInspector] public bool canRender;
-		[HideInInspector] public RenderParams[] renderParams;
-		[HideInInspector] public IndirectDrawIndexedArgs[] indirectData;
 		public void OnEnable(){
 			this.OnDestroy();
-			var assetCount = this.assets.Count;
-			this.indirectBuffer = new(Target.IndirectArguments,assetCount,IndirectDrawIndexedArgs.size);
-			this.indirectBuffer.name = "ProceduralRenderIndirect";
-			this.indirectData = new IndirectDrawIndexedArgs[assetCount];
-			var meshes = new CombineInstance[assetCount];
-			this.objectRadii = new(Target.Structured,UsageFlags.LockBufferForWrite,assetCount,sizeof(float));
-			this.objectRadii.name = "ProceduralRenderObjectRadii";
-			var objectRadii = this.objectRadii.LockBufferForWrite<float>(0,this.objectRadii.count).AsSpan();
-			for(var index = 0;index < assetCount;index += 1){
-				var mesh = meshes[index].mesh = this.assets[index].mesh.sharedMesh;
-				objectRadii[index] = mesh.bounds.extents.magnitude;
-			}
-			this.objectRadii.UnlockBufferAfterWrite<float>(this.objectRadii.count);
-			this.combined = new();
-			this.combined.CombineMeshes(meshes,false,false,false);
-			for(var index = 0;index < this.indirectData.Length;index += 1){
-				this.indirectData[index].indexCountPerInstance = this.combined.GetIndexCount(index);
-				this.indirectData[index].startIndex = this.combined.GetIndexStart(index);
-				this.indirectData[index].baseVertexIndex = this.combined.GetBaseVertex(index);
-			}
+			this.drawOptimizer.ProcessAssets(this.assets);
 			var (textureWidth,textureHeight) = (this.generationTexture.width,this.generationTexture.height);
 			var texels = this.generationTexture.GetPixelData<ColorRG16>(0);
 			var populatedTexels = new NativeReference<int>(Allocator.TempJob);
@@ -69,17 +38,14 @@ namespace ProceduralRender{
 			jobFence.Complete();
 			var typeOffsets = new NativeArray<int>(instancesPerType.Length,Allocator.TempJob);
 			for(var index = 0; index < instancesPerType.Length; index += 1){
-				this.indirectData[index].instanceCount = (uint)instancesPerType[index];
+				this.drawOptimizer.indirectData[index].instanceCount = (uint)instancesPerType[index];
 				typeOffsets[index] = index == 0 ? 0 : typeOffsets[index - 1] + instancesPerType[index - 1];
-				this.indirectData[index].startInstance = (uint)typeOffsets[index];
+				this.drawOptimizer.indirectData[index].startInstance = (uint)typeOffsets[index];
 				this.totalInstances += instancesPerType[index];
 			}
-			var instancesPerTexel = new GraphicsBuffer(Target.Structured,UsageFlags.LockBufferForWrite,findCounts.populatedTexels.Value,sizeof(int));
-			var origins = new GraphicsBuffer(Target.Structured,UsageFlags.LockBufferForWrite,findCounts.populatedTexels.Value,Marshal.SizeOf<float3>());
-			var indexOffsets = new GraphicsBuffer(Target.Structured,UsageFlags.LockBufferForWrite,findCounts.populatedTexels.Value,sizeof(int));
-			instancesPerTexel.name = "ProceduralRenderInstancesPerTexel";
-			origins.name = "ProceduralRenderOrigins";
-			indexOffsets.name = "ProceduralRenderIndexOffsets";
+			var instancesPerTexel = new GraphicsBuffer(Target.Structured,UsageFlags.LockBufferForWrite,findCounts.populatedTexels.Value,sizeof(int)){name = "ProceduralRender.instancesPerTexel"};
+			var origins = new GraphicsBuffer(Target.Structured,UsageFlags.LockBufferForWrite,findCounts.populatedTexels.Value,Marshal.SizeOf<float3>()){name = "ProceduralRender.origins"};
+			var indexOffsets = new GraphicsBuffer(Target.Structured,UsageFlags.LockBufferForWrite,findCounts.populatedTexels.Value,sizeof(int)){name = "ProceduralRender.indexOffsets"};
 			var originsMapped = origins.LockBufferForWrite<float3>(0,origins.count);
 			var indexOffsetsMapped = indexOffsets.LockBufferForWrite<int>(0,indexOffsets.count);
 			var instancesPerTexelMapped = instancesPerTexel.LockBufferForWrite<int>(0,instancesPerTexel.count);
@@ -93,56 +59,32 @@ namespace ProceduralRender{
 			var bounds = this.terrain.sharedMesh.bounds;
 			bounds.center = math.transform(worldTransform,bounds.center);
 			bounds.extents = math.abs(worldTransform.c0.xyz) * bounds.extents.x + math.abs(worldTransform.c1.xyz) * bounds.extents.y + math.abs(worldTransform.c2.xyz) * bounds.extents.z;
-			this.rays = new(Target.Structured,this.totalInstances,Marshal.SizeOf<Ray>());
-			var cbuffer = new GraphicsBuffer(Target.Constant,UsageFlags.LockBufferForWrite,1,Marshal.SizeOf<SetupRaycastCBuffer>());
-			this.rays.name = "ProceduralRenderRays";
-			cbuffer.name = "ProceduralRenderSetupRaycastsCbuffer";
-			var cbufferSpan = cbuffer.LockBufferForWrite<SetupRaycastCBuffer>(0,cbuffer.count).AsSpan();
+			this.rays = new(Target.Structured,this.totalInstances,Marshal.SizeOf<Ray>()){name = "ProceduralRender.rays"};
+			var cbuffer = new GraphicsBuffer(Target.Constant,UsageFlags.LockBufferForWrite,1,Marshal.SizeOf<SetupRaysCBuffer>()){name = "ProceduralRender.SetupRaycastCbuffer"};
+			var cbufferSpan = cbuffer.LockBufferForWrite<SetupRaysCBuffer>(0,cbuffer.count).AsSpan();
 			cbufferSpan[0].terrainBoundsMin = bounds.min;
 			cbufferSpan[0].terrainBoundsMax = bounds.max;
 			cbufferSpan[0].terrainHeight = math.abs(bounds.max.y - bounds.min.y) + 1;
 			cbufferSpan[0].textureSize = new(textureWidth,1,textureHeight);
 			cbufferSpan[0].aspectRatio = (float)textureWidth / textureHeight;
 			cbufferSpan[0].worldCellSize = (bounds.max - bounds.min) / (float3)cbufferSpan[0].textureSize;
-			cbuffer.UnlockBufferAfterWrite<SetupRaycastCBuffer>(cbuffer.count);
+			cbuffer.UnlockBufferAfterWrite<SetupRaysCBuffer>(cbuffer.count);
 			var setupRaycastsKernel = this.setupShader.FindKernel(this.setupRaycastsKernel);
 			this.setupShader.GetKernelThreadGroupSizes(setupRaycastsKernel,out var threadsX,out var threadsY,out var threadsZ);
-			this.setupShader.SetConstantBuffer("SetupRaycastCBuffer",cbuffer,0,Marshal.SizeOf<SetupRaycastCBuffer>());
+			this.setupShader.SetConstantBuffer("SetupRaycastCBuffer",cbuffer,0,Marshal.SizeOf<SetupRaysCBuffer>());
 			this.setupShader.SetBuffer(setupRaycastsKernel,"origins",origins);
 			this.setupShader.SetBuffer(setupRaycastsKernel,"indexOffsets",indexOffsets);
 			this.setupShader.SetBuffer(setupRaycastsKernel,"instancesPerTexel",instancesPerTexel);
 			this.setupShader.SetBuffer(setupRaycastsKernel,"rays",this.rays);
 			this.setupShader.Dispatch(setupRaycastsKernel,Mathf.CeilToInt((float)indexOffsets.count / threadsX),(int)threadsY,(int)threadsZ);
 			this.DispatchRays();
-			this.transforms = new(Target.Structured,this.totalInstances,Marshal.SizeOf<float3x4>());
-			this.transforms.name = "ProceduralRenderTransforms";
+			this.transforms = new(Target.Structured,this.totalInstances,Marshal.SizeOf<float3x4>()){name = "ProceduralRender.transforms"};
 			var fillTransformsKernel = this.setupShader.FindKernel(this.fillTransformsKernel);
 			this.setupShader.GetKernelThreadGroupSizes(fillTransformsKernel,out threadsX,out threadsY,out threadsZ);
 			this.setupShader.SetBuffer(fillTransformsKernel,"rays",this.rays);
 			this.setupShader.SetBuffer(fillTransformsKernel,"transforms",this.transforms);
 			this.setupShader.Dispatch(fillTransformsKernel,Mathf.CeilToInt((float)this.rays.count / threadsX),(int)threadsY,(int)threadsZ);
-			this.frustumPlanes = new(Target.Structured,UsageFlags.LockBufferForWrite,6,Marshal.SizeOf<Plane>());
-			this.visibleOffsets = new(Target.Structured,this.totalInstances,sizeof(uint));
-			this.visibleOffsetCounters = new(Target.Structured,assetCount,sizeof(uint));
-			this.frustumPlanes.name = "ProceduralRenderFrustumPlanes";
-			this.visibleOffsets.name = "ProceduralRenderVisibleOffsets";
-			this.visibleOffsetCounters.name = "ProceduralRenderVisibleOffsetCounters";
-			var cullKernel = this.cullShader.FindKernel(this.cullKernel);
-			this.cullShader.SetBuffer(cullKernel,"transforms",this.transforms);
-			this.cullShader.SetBuffer(cullKernel,"frustumPlanes",this.frustumPlanes);
-			this.cullShader.SetBuffer(cullKernel,"visibleOffsets",this.visibleOffsets);
-			this.cullShader.SetBuffer(cullKernel,"indirectBuffer",this.indirectBuffer);
-			this.cullShader.SetBuffer(cullKernel,"visibleOffsetCounters",this.visibleOffsetCounters);
-			this.cullShader.SetBuffer(cullKernel,"objectRadii",this.objectRadii);
-			this.renderParams = new RenderParams[assetCount];
-			for(var index = 0;index < this.assets.Count;index += 1){
-				this.renderParams[index] = new(this.assets[index].material);
-				this.renderParams[index].material.SetBuffer("transforms",this.transforms);
-				this.renderParams[index].material.SetBuffer("visibleOffsets",this.visibleOffsets);
-				this.renderParams[index].receiveShadows = true;
-				this.renderParams[index].worldBounds = bounds;
-				this.renderParams[index].shadowCastingMode = ShadowCastingMode.Off;
-			}
+			this.drawOptimizer.SetupDispatches(this.transforms,bounds);
 			this.canRender = true;
 			populatedTexels.Dispose();
 			instancesPerType.Dispose();
@@ -162,29 +104,14 @@ namespace ProceduralRender{
 				if(control && alt && keyboard.gKey.wasPressedThisFrame){this.OnEnable();}
 			}
 			if(!this.canRender){return;}
-			var camera = Camera.main;
-			var planes = this.frustumPlanes.LockBufferForWrite<Plane>(0,this.frustumPlanes.count);
-			GeometryUtility.CalculateFrustumPlanes(camera,planes.AsSpan());
-			this.frustumPlanes.UnlockBufferAfterWrite<Plane>(this.frustumPlanes.count);
-			this.indirectBuffer.SetData(this.indirectData);
-			this.visibleOffsetCounters.SetData(new int[this.visibleOffsetCounters.count]);
-			var cullKernel = this.cullShader.FindKernel(this.cullKernel);
-			this.cullShader.SetVector("cameraPosition",new float4(camera.transform.position,0));
-			this.cullShader.SetFloat("drawDistance",this.drawDistance);
-			this.cullShader.GetKernelThreadGroupSizes(cullKernel,out var threadsX,out var threadsY,out var threadsZ);
-			for(var index = 0;index < this.indirectData.Length;index += 1){
-				if(this.indirectData[index].instanceCount < 1){continue;}
-				this.cullShader.SetInt("drawID",index);
-				this.cullShader.SetInt("totalThreads",(int)this.indirectData[index].instanceCount);
-				this.cullShader.Dispatch(cullKernel,Mathf.CeilToInt((float)this.indirectData[index].instanceCount / threadsX),(int)threadsY,(int)threadsZ);
-			}
-			for(var index = 0;index < this.indirectBuffer.count;index += 1){
-				Graphics.RenderMeshIndirect(this.renderParams[index],this.combined,this.indirectBuffer,startCommand:index);
+			this.drawOptimizer.DispatchCompute();
+			for(var index = 0;index < this.drawOptimizer.indirectBuffer.count;index += 1){
+				Graphics.RenderMeshIndirect(this.drawOptimizer.renderParams[index],this.drawOptimizer.combinedMesh,this.drawOptimizer.indirectBuffer,startCommand:index);
 			}
 		}
 		public void DispatchRays(){
 			var resources = new RayTracingResources();
-			var results = resources.LoadFromRenderPipelineResources();
+			resources.LoadFromRenderPipelineResources();
 			var hardwareAcceleration = RayTracingContext.IsBackendSupported(RayTracingBackend.Hardware);
 			var backend = hardwareAcceleration ? RayTracingBackend.Hardware : RayTracingBackend.Compute;
 			var context = new RayTracingContext(backend,resources);
@@ -202,9 +129,8 @@ namespace ProceduralRender{
 			}
 			var urtShader = hardwareAcceleration ? (UnityEngine.Object)this.raytraceShader : this.raycastShader;
 			var shader = context.CreateRayTracingShader(urtShader);
-			var commandBuffer = new CommandBuffer();
+			var commandBuffer = new CommandBuffer(){name = "ProceduralRender.RaycastCommandBuffer"};
 			var scratchBuffer = RayTracingHelper.CreateScratchBufferForBuildAndDispatch(accelerationStructure,shader,(uint)this.totalInstances,1,1);
-			commandBuffer.name = "RaycastCommandBuffer";
 			if(scratchBuffer is not null){scratchBuffer.name = "RaycastScratchBuffer";}
 			accelerationStructure.Build(commandBuffer,scratchBuffer);
 			shader.SetAccelerationStructure(commandBuffer,"_AccelStruct",accelerationStructure);
@@ -219,12 +145,8 @@ namespace ProceduralRender{
 		public void OnDestroy(){
 			this.totalInstances = 0;
 			this.canRender = false;
-			this.indirectBuffer?.Release();
 			this.transforms?.Release();
-			this.frustumPlanes?.Release();
-			this.visibleOffsets?.Release();
-			this.visibleOffsetCounters?.Release();
-			this.objectRadii?.Release();
+			this.drawOptimizer?.Cleanup();
 		}
 	}
 	[BurstCompile]
@@ -288,11 +210,6 @@ namespace ProceduralRender{
 			}
 		}
 	}
-	[Serializable]
-	public class ProceduralAssets{
-		public MeshFilter mesh;
-		public Material material;
-	}
 	public struct ColorRG16{
 		public byte r;
 		public byte g;
@@ -302,7 +219,7 @@ namespace ProceduralRender{
 		public float distance;
 	}
 	[StructLayout(LayoutKind.Explicit)]
-	public struct SetupRaycastCBuffer{
+	public struct SetupRaysCBuffer{
 		[FieldOffset(0)] public Vector3 terrainBoundsMin;
 		[FieldOffset(16)] public Vector3 terrainBoundsMax;
 		[FieldOffset(28)] public float terrainHeight;
