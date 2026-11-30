@@ -138,3 +138,6 @@ Other channels are currently ignored.
 ## Revision 18:
 - Updated to Unity 6000.3.15f1 to allow raytracing compute path to work in builds.
 - Removed a few unrelated packages in the sample project.
+
+## Revision 19:
+- Draw optimizations abstraction/refactoring.
