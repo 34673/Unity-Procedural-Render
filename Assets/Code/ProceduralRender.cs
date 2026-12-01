@@ -12,15 +12,15 @@ namespace ProceduralRender{
 	public class ProceduralRender : MonoBehaviour{
 		public MeshFilter terrain;
 		public Texture2D generationTexture;
-		public DrawOptimizer.Assets[] assets;
+		public LODGroup[] assets;
 		[Header("Shaders")]
 		[Tooltip("Compute version of UnifiedRayTracing Shader")]
 		public ComputeShader raycastShader;
 		[Tooltip("RayTracing version of UnifiedRayTracing Shader")]
 		public RayTracingShader raytraceShader;
-		public ComputeShader setupShader;
-		public string setupRaycastsKernel = "SetupRaycasts";
-		public string fillTransformsKernel = "FillTransforms";
+		public ComputeShader setupRaysShader;
+		public string setupRaysKernelName = "SetupRays";
+		public string fillTransformsKernelName = "FillTransforms";
 		public DrawOptimizer.DrawOptimizer drawOptimizer;
 		[HideInInspector] public GraphicsBuffer rays;
 		[HideInInspector] public GraphicsBuffer transforms;
@@ -60,7 +60,7 @@ namespace ProceduralRender{
 			bounds.center = math.transform(worldTransform,bounds.center);
 			bounds.extents = math.abs(worldTransform.c0.xyz) * bounds.extents.x + math.abs(worldTransform.c1.xyz) * bounds.extents.y + math.abs(worldTransform.c2.xyz) * bounds.extents.z;
 			this.rays = new(Target.Structured,this.totalInstances,Marshal.SizeOf<Ray>()){name = "ProceduralRender.rays"};
-			var cbuffer = new GraphicsBuffer(Target.Constant,UsageFlags.LockBufferForWrite,1,Marshal.SizeOf<SetupRaysCBuffer>()){name = "ProceduralRender.SetupRaycastCbuffer"};
+			var cbuffer = new GraphicsBuffer(Target.Constant,UsageFlags.LockBufferForWrite,1,Marshal.SizeOf<SetupRaysCBuffer>()){name = "ProceduralRender.SetupRaysCbuffer"};
 			var cbufferSpan = cbuffer.LockBufferForWrite<SetupRaysCBuffer>(0,cbuffer.count).AsSpan();
 			cbufferSpan[0].terrainBoundsMin = bounds.min;
 			cbufferSpan[0].terrainBoundsMax = bounds.max;
@@ -69,21 +69,21 @@ namespace ProceduralRender{
 			cbufferSpan[0].aspectRatio = (float)textureWidth / textureHeight;
 			cbufferSpan[0].worldCellSize = (bounds.max - bounds.min) / (float3)cbufferSpan[0].textureSize;
 			cbuffer.UnlockBufferAfterWrite<SetupRaysCBuffer>(cbuffer.count);
-			var setupRaycastsKernel = this.setupShader.FindKernel(this.setupRaycastsKernel);
-			this.setupShader.GetKernelThreadGroupSizes(setupRaycastsKernel,out var threadsX,out var threadsY,out var threadsZ);
-			this.setupShader.SetConstantBuffer("SetupRaycastCBuffer",cbuffer,0,Marshal.SizeOf<SetupRaysCBuffer>());
-			this.setupShader.SetBuffer(setupRaycastsKernel,"origins",origins);
-			this.setupShader.SetBuffer(setupRaycastsKernel,"indexOffsets",indexOffsets);
-			this.setupShader.SetBuffer(setupRaycastsKernel,"instancesPerTexel",instancesPerTexel);
-			this.setupShader.SetBuffer(setupRaycastsKernel,"rays",this.rays);
-			this.setupShader.Dispatch(setupRaycastsKernel,Mathf.CeilToInt((float)indexOffsets.count / threadsX),(int)threadsY,(int)threadsZ);
+			var setupRaysKernel = this.setupRaysShader.FindKernel(this.setupRaysKernelName);
+			this.setupRaysShader.GetKernelThreadGroupSizes(setupRaysKernel,out var threadsX,out var threadsY,out var threadsZ);
+			this.setupRaysShader.SetConstantBuffer("SetupRaysCBuffer",cbuffer,0,Marshal.SizeOf<SetupRaysCBuffer>());
+			this.setupRaysShader.SetBuffer(setupRaysKernel,"origins",origins);
+			this.setupRaysShader.SetBuffer(setupRaysKernel,"indexOffsets",indexOffsets);
+			this.setupRaysShader.SetBuffer(setupRaysKernel,"instancesPerTexel",instancesPerTexel);
+			this.setupRaysShader.SetBuffer(setupRaysKernel,"rays",this.rays);
+			this.setupRaysShader.Dispatch(setupRaysKernel,Mathf.CeilToInt((float)indexOffsets.count / threadsX),(int)threadsY,(int)threadsZ);
 			this.DispatchRays();
 			this.transforms = new(Target.Structured,this.totalInstances,Marshal.SizeOf<float3x4>()){name = "ProceduralRender.transforms"};
-			var fillTransformsKernel = this.setupShader.FindKernel(this.fillTransformsKernel);
-			this.setupShader.GetKernelThreadGroupSizes(fillTransformsKernel,out threadsX,out threadsY,out threadsZ);
-			this.setupShader.SetBuffer(fillTransformsKernel,"rays",this.rays);
-			this.setupShader.SetBuffer(fillTransformsKernel,"transforms",this.transforms);
-			this.setupShader.Dispatch(fillTransformsKernel,Mathf.CeilToInt((float)this.rays.count / threadsX),(int)threadsY,(int)threadsZ);
+			var fillTransformsKernel = this.setupRaysShader.FindKernel(this.fillTransformsKernelName);
+			this.setupRaysShader.GetKernelThreadGroupSizes(fillTransformsKernel,out threadsX,out threadsY,out threadsZ);
+			this.setupRaysShader.SetBuffer(fillTransformsKernel,"rays",this.rays);
+			this.setupRaysShader.SetBuffer(fillTransformsKernel,"transforms",this.transforms);
+			this.setupRaysShader.Dispatch(fillTransformsKernel,Mathf.CeilToInt((float)this.rays.count / threadsX),(int)threadsY,(int)threadsZ);
 			this.drawOptimizer.SetupDispatches(this.transforms,bounds);
 			this.canRender = true;
 			populatedTexels.Dispose();

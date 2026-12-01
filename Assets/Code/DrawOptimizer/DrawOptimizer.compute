@@ -3,16 +3,23 @@ struct Plane{
 	float3 normal;
 	float distance;
 };
+struct LODMetadata{
+	int offset;
+	int count;
+};
 //======================================
-// Cull
+// Cull And Select LOD
 //======================================
-#pragma kernel Cull
+#pragma kernel CullAndSelectLOD
 cbuffer Globals{
 	float3 cameraPosition;
-	float drawDistance;
+	int screenHeight;
+	float processedFOV;
 };
 StructuredBuffer<Plane> frustumPlanes;
 StructuredBuffer<float> geometricError;
+StructuredBuffer<LODMetadata> lodMetadata;
+StructuredBuffer<float> lodThresholds;
 StructuredBuffer<float3x4> transforms;
 RWStructuredBuffer<uint> indirectBuffer;
 RWStructuredBuffer<uint> visibleOffsets;
@@ -22,12 +29,15 @@ int totalThreads;
 #define INDIRECT_INSTANCE_COUNT(index) indirectBuffer[index * 5 + 1]
 #define INDIRECT_BASE_INSTANCE(index) indirectBuffer[index * 5 + 4]
 [numthreads(64,1,1)]
-void Cull(uint3 id : SV_DispatchThreadID){
+void CullAndSelectLOD(uint3 id : SV_DispatchThreadID){
 	if(id.x >= totalThreads){return;}
 	uint offset = INDIRECT_BASE_INSTANCE(drawID) + id.x;
 	float3 objectPosition = float3(transforms[offset][0].w,transforms[offset][1].w,transforms[offset][2].w);
-    float distanceToCamera = distance(cameraPosition,objectPosition);
-    bool visible = distanceToCamera <= drawDistance;
+	float distanceToCamera = distance(cameraPosition,objectPosition);
+	float screenSpaceError = geometricError[drawID] * screenHeight / (distanceToCamera * processedFOV);
+	int lastLod = max(lodMetadata[drawID].count - 2,0);
+    int cullThresholdIndex = lodMetadata[drawID].offset + lastLod;
+	bool visible = screenSpaceError >= lodThresholds[cullThresholdIndex] * screenHeight;
 	if(!visible){
 		InterlockedAdd(INDIRECT_INSTANCE_COUNT(drawID),-1);
 		return;
@@ -42,8 +52,24 @@ void Cull(uint3 id : SV_DispatchThreadID){
 		InterlockedAdd(INDIRECT_INSTANCE_COUNT(drawID),-1);
 		return;
 	}
+    uint lodIndex = -1;
+    if(screenSpaceError > lodThresholds[drawID] * screenHeight){
+        lodIndex = drawID;
+    }
+    else{
+		for(index = lastLod;index >= 0;index -= 1){
+			uint commandOffset = lodMetadata[drawID].offset + index;
+			if(screenSpaceError < lodThresholds[commandOffset] * screenHeight){continue;}
+			lodIndex = commandOffset;
+		}
+    }
 	uint counter;
-	InterlockedAdd(visibleCounters[drawID],1,counter);
-    uint visibleIndex = INDIRECT_BASE_INSTANCE(drawID) + counter;
+	if(lodIndex == -1){return;} //Shouldn't happen because of earlier screenspace culling.
+	InterlockedAdd(visibleCounters[lodIndex],1,counter);
+	if(lodIndex != drawID){
+		InterlockedAdd(INDIRECT_INSTANCE_COUNT(drawID),-1);
+		InterlockedAdd(INDIRECT_INSTANCE_COUNT(lodIndex),1,counter);
+	}
+	uint visibleIndex = INDIRECT_BASE_INSTANCE(lodIndex) + counter;
 	visibleOffsets[visibleIndex] = offset;
 }

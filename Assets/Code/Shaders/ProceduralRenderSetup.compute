@@ -45,13 +45,13 @@ struct Ray{
 RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<float3x4> transforms;
 //=======================================
-// Setup Raycasts
+// Setup Rays
 //=======================================
-#pragma kernel SetupRaycasts
+#pragma kernel SetupRays
 StructuredBuffer<int> indexOffsets;
 StructuredBuffer<int> instancesPerTexel;
 StructuredBuffer<float3> origins;
-cbuffer SetupRaycastCBuffer{
+cbuffer SetupRaysCBuffer{
 	float3 terrainBoundsMin;
 	float3 terrainBoundsMax;
 	float terrainHeight;
@@ -60,7 +60,7 @@ cbuffer SetupRaycastCBuffer{
 	float3 worldCellSize;
 };
 [numthreads(64,1,1)]
-void SetupRaycasts(uint3 id : SV_DispatchThreadID){
+void SetupRays(uint3 id : SV_DispatchThreadID){
 	int index = id.x;
 	uint indexOffset = indexOffsets[index];
 	uint instances = instancesPerTexel[index];
